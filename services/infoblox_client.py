@@ -516,6 +516,38 @@ class InfobloxClient:
         return result
 
     # Next-available subnet/address block operations
+    def _allocate_next(
+        self, block_id: str, action: str, resource: str, cidr: int, count: int, comment: str | None, **kwargs
+    ) -> dict[str, Any]:
+        """
+        POST .../<action> on an address block, the way the Infoblox API expects it.
+
+        The API takes ``cidr`` and ``count`` as QUERY parameters and refuses any request body
+        (HTTP 400 "body is not allowed"), so the allocation call cannot carry a comment.
+        When a comment is given it is stamped on each new object with a follow-up PATCH.
+        The two calls are not atomic: if the stamp fails the object exists without its comment.
+        That is reported in ``comment_errors`` (object id + error) instead of raising, because
+        raising would hide an allocation that really happened.
+        """
+        params = {"cidr": cidr, "count": count, **kwargs}
+        result = self._request(
+            "POST",
+            f"{self._resource_endpoint(block_id, 'ipam/address_block')}/{action}",
+            params=params,
+        )
+        address_block_cache.clear()
+        if comment:
+            errors = []
+            for item in result.get("results") or []:
+                try:
+                    self._request("PATCH", self._resource_endpoint(item["id"], resource), json={"comment": comment})
+                    item["comment"] = comment
+                except Exception as e:  # noqa: BLE001
+                    errors.append({"id": item.get("id"), "error": str(e)[:200]})
+            if errors:
+                result["comment_errors"] = errors
+        return result
+
     def allocate_next_available_subnet(
         self, block_id: str, cidr: int, count: int = 1, comment: str | None = None, **kwargs
     ) -> dict[str, Any]:
@@ -526,14 +558,10 @@ class InfobloxClient:
             block_id: Parent address block ID
             cidr: CIDR prefix length (e.g., 24 for /24)
             count: Number of subnets to allocate
-            comment: Optional description
+            comment: Optional description (stamped after allocation; see ``_allocate_next``)
+            **kwargs: Extra query parameters for the allocation call
         """
-        data = {"cidr": cidr, "count": count, "comment": comment, **kwargs}
-        return self._request(
-            "POST",
-            f"{self._resource_endpoint(block_id, 'ipam/address_block')}/nextavailablesubnet",
-            json=data,
-        )
+        return self._allocate_next(block_id, "nextavailablesubnet", "ipam/subnet", cidr, count, comment, **kwargs)
 
     def allocate_next_available_address_block(
         self, block_id: str, cidr: int, count: int = 1, comment: str | None = None, **kwargs
@@ -545,13 +573,11 @@ class InfobloxClient:
             block_id: Parent address block ID
             cidr: CIDR prefix length
             count: Number of blocks to allocate
-            comment: Optional description
+            comment: Optional description (stamped after allocation; see ``_allocate_next``)
+            **kwargs: Extra query parameters for the allocation call
         """
-        data = {"cidr": cidr, "count": count, "comment": comment, **kwargs}
-        return self._request(
-            "POST",
-            f"{self._resource_endpoint(block_id, 'ipam/address_block')}/nextavailableaddressblock",
-            json=data,
+        return self._allocate_next(
+            block_id, "nextavailableaddressblock", "ipam/address_block", cidr, count, comment, **kwargs
         )
 
     # ==================== DHCP API Methods ====================
